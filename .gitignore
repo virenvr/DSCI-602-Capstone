@@ -1,0 +1,4 @@
+Miniconda3-*.sh
+data/
+logs/
+__pycache__/

@@ -1,0 +1,10 @@
+# Python packages for generating the OpenFOAM datasets (tracks A-D, geometry bank, sensors)
+#   pip install -r requirements.txt
+# OpenFOAM itself is not a Python package - it runs from the Apptainer image (see launch.sh).
+
+numpy>=1.24        # required: case writing, field parsing, sensor sets
+scipy>=1.10        # geometry-bank connectivity check (faster; pure-numpy fallback exists)
+matplotlib>=3.7    # geometry previews, point-in-polygon checks, plots
+
+# For the PINN (pinn_recon.py) - not needed for data generation:
+# torch>=2.1

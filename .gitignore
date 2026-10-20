@@ -2,3 +2,4 @@ Miniconda3-*.sh
 data/
 logs/
 __pycache__/
+launch.sh

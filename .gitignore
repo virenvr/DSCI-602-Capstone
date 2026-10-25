@@ -3,3 +3,5 @@ data/
 logs/
 __pycache__/
 launch.sh
+pinn_gpu.sbatch
+afl20.sbatch

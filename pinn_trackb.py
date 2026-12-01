@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pinn_core import (add_common_args, aggregate, dataset_cases, read_rows,  # noqa: E402
+from pinn_core import (apply_shard, all_rows, add_common_args, aggregate, dataset_cases, read_rows,  # noqa: E402
                        reconstruct_case, selected_datasets, setup)
 
 TRACK = "trackB_geometry"
@@ -46,6 +46,7 @@ def main():
         names = args.cases or dataset_cases(ds, split=None if args.split == "all" else args.split)
         names = [n for n in names if (ds / "fields" / f"{n}.npz").exists()][:args.max_cases]
         plan += [(ds, n, k, z) for n in names for k in args.n_sensors for z in args.noise]
+    plan = apply_shard(plan, args.shard)
     print(f"{len(plan)} runs planned")
     if args.dry_run:
         for ds, n, k, z in plan:
@@ -56,7 +57,7 @@ def main():
     for ds, name, k, z in plan:
         reconstruct_case(ds, name, args, device, out / ds.name, k, z)
 
-    rows = [r for ds in selected_datasets(args, TRACK) for r in read_rows(out / ds.name / "summary_single.csv")]
+    rows = all_rows(out, "summary_single.csv")   # every dataset run so far (parallel jobs too)
     aggregate(rows, ["dataset", "n_sensors", "noise"], out / "summary_by_family.csv",
               "Track B - reconstruction error by dataset")
     aggregate(rows, ["dataset", "subtype", "n_sensors", "noise"], out / "summary_by_subtype.csv")

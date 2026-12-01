@@ -1,33 +1,29 @@
 """
-geometry_bank.py - random 2D geometries for the PINN geometry studies, plus an independent validator.
+geometry_bank.py - random airfoils for the PINN studies (Tracks B and C and the combined study), plus an
+independent validator.
 
-Four families (100 each by default -> 400 geometries):
-    cavity    lid-driven cavity, random aspect ratio 0.75-1.5, with 1-3 shapes inside
-    channel   no-slip channel (6 x 1), parabolic inlet, 1-3 shapes inside
-    airfoil   random NACA 4-digit section (camber 0-6%, thickness 9-18%) at -4..12 deg,
-              slip far-field walls
-    step      backward-facing step, forward-facing step, wall rib(s), open groove (exact blockMesh)
-Shapes: circle, ellipse, square, rectangle, triangle - random size, aspect ratio and rotation.
+Each geometry is a random NACA 4-digit section (camber 0-6%, thickness 9-18%) at -4..12 deg angle of
+attack, chord 1, in a 4 x 2 free-stream box with slip far-field walls (Track B's domain; the combined
+study re-meshes the same outline in its own wider domain).
 
-Placement: every candidate geometry is checked by validate(); invalid candidates are rejected
-and resampled. The finished bank is then saved, reloaded from JSON and re-validated from
-scratch, so the reported invalid count (which must be 0) is an independent check. validate()
-tests: simple polygons, minimum resolvable thickness, clearance of every body from walls and
-from other bodies (in mesh cells), a single connected fluid region (rasterized), a minimum
-open fraction in every channel cross-section, a valid snappy inside point, and a cell budget.
+Placement: every candidate is checked by validate(); invalid candidates are rejected and resampled. The
+finished bank is saved, reloaded from JSON and re-validated from scratch, so the reported invalid count
+(which must be 0) is an independent check. validate() tests: a simple polygon, a minimum resolvable
+thickness, clearance from the domain walls (in mesh cells), a single connected fluid region
+(rasterized), a valid snappy inside point, and a cell budget.
 
-Every geometry is reproducible from (seed, family, index): geometry i does not change when the
-bank size changes.
+Airfoil k is reproducible from (seed, k) alone and does not change with the bank size: afl_000 ...
+afl_099 are the same airfoils as in the earlier four-family bank, so existing datasets stay valid, and
+more airfoils (afl_100, ...) continue the same random sequence.
 
 Usage:
-    python geometry_bank.py                         # 400 geometries -> data/geometry_bank
-    python geometry_bank.py --n 40 --out /tmp/bank  # smaller bank
+    python geometry_bank.py                         # 100 airfoils -> data/geometry_bank
+    python geometry_bank.py --n 400                 # 400 airfoils (afl_000 ... afl_399)
 """
 from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 import time
 from collections import Counter
@@ -39,47 +35,30 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from foam_common import Geometry, background_cells  # noqa: E402
 
-FAMILIES = ("cavity", "channel", "airfoil", "step")
-PREFIX = {"cavity": "cav", "channel": "chn", "airfoil": "afl", "step": "stp"}
-DENSITY = {"cavity": 128, "channel": 64, "airfoil": 56, "step": 48}   # cells per unit length
-SHAPES = ("circle", "ellipse", "square", "rectangle", "triangle")
+FAMILIES = ("airfoil",)
+PREFIX = {"airfoil": "afl"}
+DENSITY = {"airfoil": 56}        # background cells per chord (Track B mesh)
 DEFAULT_SEED = 20261019
+SEED_STREAM = 2                  # the airfoil family's stream in the original four-family bank: keeps
+                                 # afl_000 ... identical to the airfoils generated before
 
 # Validity thresholds, in background cells (h = 1 / density)
 WALL_CLEARANCE = 6       # body to domain boundary
 BODY_CLEARANCE = 8       # body to body
-MIN_BLOCK = 4            # smallest block edge (steps)
+MIN_BLOCK = 4            # smallest block edge
 MIN_THICKNESS = 2.0      # 2*area/perimeter of a body (~ half its thinnest dimension) in cells
 INSIDE_CLEARANCE = 3     # snappy inside point to any boundary
-MIN_OPEN_FRACTION = 0.4  # channel/step: fluid fraction of every cross-section vs inlet height
+MIN_OPEN_FRACTION = 0.4  # (channels only; kept for the validator)
 MAX_CELLS = 120_000
 
 # ======================================================================================
-# Shapes
+# Airfoil sections
 # ======================================================================================
 
 
 def _rotate(P, angle, about=(0.0, 0.0)):
     c, s = np.cos(angle), np.sin(angle)
     return (np.asarray(P) - about) @ np.array([[c, -s], [s, c]]).T + about
-
-
-def shape_polygon(shape, center, size, aspect=1.0, angle=0.0, n_round=96):
-    """size = diameter / side / circumscribed diameter (triangle); aspect applies to ellipse, rectangle."""
-    a = size / 2
-    if shape in ("circle", "ellipse"):
-        b = a * (aspect if shape == "ellipse" else 1.0)
-        t = np.linspace(0, 2 * np.pi, n_round, endpoint=False)
-        P = np.c_[a * np.cos(t), b * np.sin(t)]
-    elif shape in ("square", "rectangle"):
-        b = a * (aspect if shape == "rectangle" else 1.0)
-        P = np.array([[-a, -b], [a, -b], [a, b], [-a, b]])
-    elif shape == "triangle":
-        t = np.deg2rad([90, 210, 330])
-        P = np.c_[a * np.cos(t), a * np.sin(t)]
-    else:
-        raise ValueError(shape)
-    return _rotate(P, angle) + center
 
 
 def naca4(m, p, t, n=100):
@@ -255,8 +234,8 @@ def validate(geo: Geometry):
         probs.append("all blocks solid")
 
     bodies = [np.asarray(b["polygon"], float) for b in geo.bodies]
-    if geo.params.get("family") in ("cavity", "channel", "airfoil") and not bodies and geo.params.get("subtype") != "plain":
-        probs.append("no body placed")
+    if not bodies:
+        probs.append("no airfoil placed")
     if bodies and (len(geo.xs) != 2 or len(geo.ys) != 2):
         probs.append("bodies require a single-block background")
     for k, P in enumerate(bodies):
@@ -315,7 +294,7 @@ def validate(geo: Geometry):
 
 
 # ======================================================================================
-# Family samplers
+# Sampler
 # ======================================================================================
 
 
@@ -339,65 +318,6 @@ def pick_inside_point(geo: Geometry):
     return [float(v) for v in pts[d.argmax()]]
 
 
-def _body(shape, center, size, aspect, angle):
-    P = shape_polygon(shape, center, size, aspect, angle)
-    return {"shape": shape, "params": {"center": [float(center[0]), float(center[1])], "size": float(size),
-                                       "aspect": float(aspect), "angle_deg": float(np.rad2deg(angle))},
-            "polygon": np.round(P, 10).tolist()}
-
-
-def _place_shapes(rng, n, box, size_range, h, others=None, tries=200):
-    """Place up to n random shapes inside box=(x0, x1, y0, y1) with clearance; returns bodies."""
-    bodies = []
-    for _ in range(n):
-        for _ in range(tries):
-            shape = SHAPES[rng.integers(len(SHAPES))]
-            size = rng.uniform(*size_range)
-            aspect = rng.uniform(0.4, 0.8)
-            angle = rng.uniform(0, np.pi)
-            m = size / 2 + WALL_CLEARANCE * h
-            if box[1] - box[0] <= 2 * m or box[3] - box[2] <= 2 * m:
-                continue
-            c = (rng.uniform(box[0] + m, box[1] - m), rng.uniform(box[2] + m, box[3] - m))
-            b = _body(shape, c, size, aspect, angle)
-            P = np.asarray(b["polygon"])
-            lo, hi = P.min(0), P.max(0)   # corners of rotated shapes reach beyond size/2
-            if (lo[0] - box[0] < WALL_CLEARANCE * h or box[1] - hi[0] < WALL_CLEARANCE * h or
-                    lo[1] - box[2] < WALL_CLEARANCE * h or box[3] - hi[1] < WALL_CLEARANCE * h):
-                continue
-            if all(not polygons_overlap(P, np.asarray(o["polygon"])) and
-                   poly_distance(P, np.asarray(o["polygon"])) >= BODY_CLEARANCE * h for o in bodies):
-                bodies.append(b)
-                break
-    return bodies
-
-
-def sample_cavity(rng, name):
-    dens = DENSITY["cavity"]
-    W, H = 1.0, float(rng.uniform(0.75, 1.5))
-    n = int(rng.choice([1, 2, 3], p=[0.45, 0.35, 0.20]))
-    smax = 0.32 / (1 + 0.25 * (n - 1))
-    bodies = _place_shapes(rng, n, (0, W, 0, H), (0.10 * min(W, H), smax * min(W, H)), 1 / dens)
-    g = Geometry(name, "cavity", [0.0, W], [0.0, H], [], dens, W,
-                 {"family": "cavity", "subtype": f"{len(bodies)}_shapes", "aspect_ratio": H / W,
-                  "shapes": [b["shape"] for b in bodies]}, bodies)
-    g.inside_point = pick_inside_point(g)
-    return g
-
-
-def sample_channel(rng, name):
-    dens = DENSITY["channel"]
-    L, H = 6.0, 1.0
-    n = int(rng.choice([1, 2, 3], p=[0.45, 0.35, 0.20]))
-    smax = 0.35 / (1 + 0.15 * (n - 1))
-    bodies = _place_shapes(rng, n, (0.8, 3.8, 0.0, H), (0.10, smax), 1 / dens)
-    g = Geometry(name, "channel", [0.0, L], [0.0, H], [], dens, H,
-                 {"family": "channel", "subtype": f"{len(bodies)}_shapes", "length": L, "height": H,
-                  "shapes": [b["shape"] for b in bodies]}, bodies, inlet="parabolic")
-    g.inside_point = pick_inside_point(g)
-    return g
-
-
 def sample_airfoil(rng, name):
     dens = DENSITY["airfoil"]
     m = 0.0 if rng.random() < 0.3 else float(rng.uniform(0.01, 0.06))
@@ -416,71 +336,26 @@ def sample_airfoil(rng, name):
     return g
 
 
-def blocks_from_rects(x_range, y_range, rects):
-    """Block grid whose solid blocks are exactly the union of axis-aligned rects (x0, x1, y0, y1)."""
-    xs = sorted({x_range[0], x_range[1], *[v for r in rects for v in r[:2]]})
-    ys = sorted({y_range[0], y_range[1], *[v for r in rects for v in r[2:]]})
-    removed = []
-    for i in range(len(xs) - 1):
-        for j in range(len(ys) - 1):
-            cx, cy = 0.5 * (xs[i] + xs[i + 1]), 0.5 * (ys[j] + ys[j + 1])
-            if any(r[0] < cx < r[1] and r[2] < cy < r[3] for r in rects):
-                removed.append((i, j))
-    return [float(v) for v in xs], [float(v) for v in ys], removed
-
-
-def sample_step(rng, name):
-    dens = DENSITY["step"]
-    q = lambda v: round(float(v), 4)  # noqa: E731  (tidy block coordinates)
-    sub = ("bfs", "ffs", "rib", "groove")[rng.integers(4)]
-    if sub == "bfs":
-        s, l_in, l_out = q(rng.uniform(0.3, 1.0)), q(rng.uniform(1.0, 2.0)), q(rng.uniform(6.0, 10.0))
-        L = q(l_in + l_out)
-        xs, ys, rm = blocks_from_rects((0, L), (0, q(s + 1)), [(0, l_in, 0, s)])
-        params = {"step_height": s, "inlet_length": l_in, "expansion_ratio": (s + 1) / 1}
-    elif sub == "ffs":
-        s, xs_ = q(rng.uniform(0.2, 0.5)), q(rng.uniform(2.0, 4.0))
-        L = q(xs_ + rng.uniform(5.0, 7.0))
-        xs, ys, rm = blocks_from_rects((0, L), (0, 1), [(xs_, L, 0, s)])
-        params = {"step_height": s, "step_x": xs_, "contraction_ratio": 1 / (1 - s)}
-    elif sub == "rib":
-        L = 10.0
-        xr, w, hr = q(rng.uniform(2.0, 3.5)), q(rng.uniform(0.1, 1.0)), q(rng.uniform(0.15, 0.45))
-        rects = [(xr, q(xr + w), 0, hr)]
-        params = {"ribs": [{"wall": "bottom", "x": xr, "width": w, "height": hr}]}
-        if rng.random() < 0.5:
-            xt, wt, ht = q(xr + rng.uniform(-0.5, 2.0)), q(rng.uniform(0.1, 1.0)), q(rng.uniform(0.15, 0.45))
-            rects.append((xt, q(xt + wt), q(1 - ht), 1.0))
-            params["ribs"].append({"wall": "top", "x": xt, "width": wt, "height": ht})
-        xs, ys, rm = blocks_from_rects((0, L), (0, 1), rects)
-    else:
-        L = 10.0
-        d, xa, w = q(rng.uniform(0.2, 1.0)), q(rng.uniform(2.0, 3.0)), q(rng.uniform(0.4, 2.0))
-        xs, ys, rm = blocks_from_rects((0, L), (-d, 1), [(0, xa, -d, 0), (q(xa + w), L, -d, 0)])
-        params = {"groove_depth": d, "groove_x": xa, "groove_width": w}
-    params.update(family="step", subtype=sub)
-    return Geometry(name, "channel", xs, ys, rm, dens, 1.0, params, [], None, "parabolic")
-
-
-SAMPLERS = {"cavity": sample_cavity, "channel": sample_channel, "airfoil": sample_airfoil, "step": sample_step}
-
 # ======================================================================================
 # Bank
 # ======================================================================================
 
 
-def make_geometry(family, index, seed=DEFAULT_SEED, max_attempts=500):
-    """Sample until valid. Returns (geometry, n_rejected, Counter of rejection reasons)."""
+def make_geometry(family="airfoil", index=0, seed=DEFAULT_SEED, max_attempts=500):
+    """Sample airfoil `index` until valid. Returns (geometry, n_rejected, Counter of rejection reasons)."""
+    if family != "airfoil":
+        raise ValueError(f"the geometry bank makes airfoils only (asked for {family!r})")
+    import re
     reasons = Counter()
     for attempt in range(max_attempts):
-        rng = np.random.default_rng([seed, FAMILIES.index(family), index, attempt])
-        g = SAMPLERS[family](rng, f"{PREFIX[family]}_{index:03d}")
+        rng = np.random.default_rng([seed, SEED_STREAM, index, attempt])
+        g = sample_airfoil(rng, f"{PREFIX['airfoil']}_{index:03d}")
         probs = validate(g)
         if not probs:
             g.params["sample_attempts"] = attempt + 1
             return g, attempt, reasons
         reasons.update(re.sub(r"[\d.]+", "#", p.split(":")[-1].strip().split(" (")[0]) for p in probs)
-    raise RuntimeError(f"could not place a valid {family} geometry #{index}")
+    raise RuntimeError(f"could not place a valid airfoil #{index}")
 
 
 def geometry_from_dict(d):
@@ -489,24 +364,20 @@ def geometry_from_dict(d):
     return Geometry(**d)
 
 
-def make_bank(n_total=400, seed=DEFAULT_SEED, verbose=True):
-    if n_total % len(FAMILIES):
-        raise ValueError(f"n_total must be a multiple of {len(FAMILIES)}")
-    per = n_total // len(FAMILIES)
-    bank, stats = [], {}
-    for fam in FAMILIES:
-        t0, rejected, reasons = time.time(), 0, Counter()
-        for i in range(per):
-            g, rej, why = make_geometry(fam, i, seed)
-            bank.append(g)
-            rejected += rej
-            reasons += why
-        stats[fam] = {"accepted": per, "rejected_candidates": rejected,
-                      "top_rejection_reasons": dict(reasons.most_common(5)),
-                      "subtypes": dict(Counter(g.params["subtype"] for g in bank if g.params["family"] == fam)),
-                      "seconds": round(time.time() - t0, 1)}
-        if verbose:
-            print(f"  {fam:8s} {per} accepted, {rejected} rejected candidates ({stats[fam]['seconds']} s)")
+def make_bank(n_total=100, seed=DEFAULT_SEED, verbose=True):
+    """Airfoils afl_000 ... afl_<n_total-1>."""
+    t0, rejected, reasons, bank = time.time(), 0, Counter(), []
+    for i in range(n_total):
+        g, rej, why = make_geometry("airfoil", i, seed)
+        bank.append(g)
+        rejected += rej
+        reasons += why
+    stats = {"airfoil": {"accepted": n_total, "rejected_candidates": rejected,
+                         "top_rejection_reasons": dict(reasons.most_common(5)),
+                         "symmetric": sum(g.bodies[0]["params"]["m"] == 0 for g in bank),
+                         "seconds": round(time.time() - t0, 1)}}
+    if verbose:
+        print(f"  airfoils {n_total} accepted, {rejected} rejected candidates ({stats['airfoil']['seconds']} s)", file=sys.stderr)
     return bank, stats
 
 
@@ -523,7 +394,8 @@ def save_bank(bank, out_dir, seed, stats):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "bank.json").write_text(json.dumps(
-        {"seed": seed, "n_total": len(bank), "geometries": [asdict(g) for g in bank]}, indent=1))
+        {"seed": seed, "n_total": len(bank), "airfoils_only": True, "geometries": [asdict(g) for g in bank]},
+        indent=1))
     reloaded = load_bank(out / "bank.json")             # independent check on what was written
     report = validate_bank(reloaded)
     report.update(seed=seed, sampling=stats, thresholds_in_cells={
@@ -539,17 +411,18 @@ def load_bank(path):
     return [geometry_from_dict(g) for g in d["geometries"]]
 
 
-def load_or_make_bank(out_dir, n_total=400, seed=DEFAULT_SEED, preview=True):
-    """Reuse data/geometry_bank/bank.json if it matches (n_total, seed), otherwise build it."""
+def load_or_make_bank(out_dir, n_total=100, seed=DEFAULT_SEED, preview=True):
+    """Reuse data/geometry_bank/bank.json if it is an airfoil bank of this size and seed, otherwise
+    build it (an older four-family bank.json is replaced; its airfoils come out identical)."""
     path = Path(out_dir) / "bank.json"
     if path.exists():
         d = json.loads(path.read_text())
-        if d.get("seed") == seed and d.get("n_total") == n_total:
+        if d.get("seed") == seed and d.get("n_total") == n_total and d.get("airfoils_only"):
             return [geometry_from_dict(g) for g in d["geometries"]]
-    print(f"building geometry bank: {n_total} geometries (seed {seed})")
+    print(f"building geometry bank: {n_total} airfoils (seed {seed})", file=sys.stderr)
     bank, stats = make_bank(n_total, seed)
     report = save_bank(bank, out_dir, seed, stats)
-    print(f"  validation: {report['n_geometries']} geometries, {report['n_invalid']} invalid -> {out_dir}")
+    print(f"  validation: {report['n_geometries']} geometries, {report['n_invalid']} invalid -> {out_dir}", file=sys.stderr)
     if report["n_invalid"]:
         raise SystemExit(f"invalid geometries in bank: {report['invalid']}")
     if preview:
@@ -558,14 +431,12 @@ def load_or_make_bank(out_dir, n_total=400, seed=DEFAULT_SEED, preview=True):
 
 
 def by_family(bank):
-    out = {f: [] for f in FAMILIES}
-    for g in bank:
-        out[g.params["family"]].append(g)
-    return out
+    """{"airfoil": [...]} (kept for the track scripts, which select by family)."""
+    return {"airfoil": [g for g in bank if g.params.get("family") == "airfoil"]}
 
 
-def save_previews(bank, out_dir, max_per_family=100):
-    """One PNG per family with every geometry drawn (needs matplotlib; skipped otherwise)."""
+def save_previews(bank, out_dir, max_n=100):
+    """preview_airfoil.png with every airfoil drawn (needs matplotlib; skipped otherwise)."""
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -574,52 +445,44 @@ def save_previews(bank, out_dir, max_per_family=100):
         from matplotlib.patches import Rectangle
     except ImportError:
         return
-    for fam, geos in by_family(bank).items():
-        geos = geos[:max_per_family]
-        if not geos:
-            continue
-        cols = 10 if fam in ("cavity",) else 5
-        rows = int(np.ceil(len(geos) / cols))
-        fig, axes = plt.subplots(rows, cols, figsize=(2.2 * cols, (1.3 if fam != "cavity" else 2.2) * rows),
-                                 squeeze=False)
-        for ax, g in zip(axes.ravel(), geos):
-            ax.add_patch(Rectangle((g.xs[0], g.ys[0]), g.xs[-1] - g.xs[0], g.ys[-1] - g.ys[0],
-                                   fill=False, lw=0.6))
-            for P in solid_polygons(g):
-                ax.add_patch(MPoly(P, closed=True, color="0.25", lw=0))
-            if g.inside_point:
-                ax.plot(*g.inside_point, ".", color="tab:red", ms=2)
-            ax.set_xlim(g.xs[0], g.xs[-1])
-            ax.set_ylim(g.ys[0], g.ys[-1])
-            ax.set_aspect("equal")
-            ax.set_xticks([])
-            ax.set_yticks([])
-            ax.set_title(f"{g.name} {g.params['subtype']}", fontsize=6)
-        for ax in axes.ravel()[len(geos):]:
-            ax.axis("off")
-        fig.tight_layout()
-        fig.savefig(Path(out_dir) / f"preview_{fam}.png", dpi=110)
-        plt.close(fig)
+    geos = bank[:max_n]
+    if not geos:
+        return
+    cols = 5
+    rows = int(np.ceil(len(geos) / cols))
+    fig, axes = plt.subplots(rows, cols, figsize=(2.2 * cols, 1.3 * rows), squeeze=False)
+    for ax, g in zip(axes.ravel(), geos):
+        ax.add_patch(Rectangle((g.xs[0], g.ys[0]), g.xs[-1] - g.xs[0], g.ys[-1] - g.ys[0], fill=False, lw=0.6))
+        for P in solid_polygons(g):
+            ax.add_patch(MPoly(P, closed=True, color="0.25", lw=0))
+        ax.set_xlim(g.xs[0], g.xs[-1])
+        ax.set_ylim(g.ys[0], g.ys[-1])
+        ax.set_aspect("equal")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_title(f"{g.name} {g.params['subtype']} {g.params['aoa_deg']:.1f} deg", fontsize=6)
+    for ax in axes.ravel()[len(geos):]:
+        ax.axis("off")
+    fig.tight_layout()
+    fig.savefig(Path(out_dir) / "preview_airfoil.png", dpi=110)
+    plt.close(fig)
 
 
 # ======================================================================================
 # Helpers shared by the track scripts
 # ======================================================================================
 
-# Each family is written as its own dataset folder inside a track
-DATASETS = {"cavity": "shapes_in_cavity", "channel": "shapes_in_channel", "airfoil": "airfoils", "step": "steps"}
-
-FAMILY_RE_DEF = {"cavity": "U_lid * width / nu", "channel": "U_mean * channel height / nu",
-                 "airfoil": "U_inf * chord / nu", "step": "U_mean * inlet height / nu"}
+DATASETS = {"airfoil": "airfoils"}           # each track writes data/<track>/airfoils/
+FAMILY_RE_DEF = {"airfoil": "U_inf * chord / nu"}
 
 
-def add_bank_args(p, n_default=400):
+def add_bank_args(p, n_default=100):
     p.add_argument("--n-geometries", type=int, default=n_default,
-                   help="size of the shared geometry bank (multiple of 4; 100 per family by default)")
+                   help="airfoils in the bank (afl_000 ...); a larger bank only adds airfoils")
     p.add_argument("--bank-seed", type=int, default=DEFAULT_SEED, help="geometry bank seed")
     p.add_argument("--no-sensors", action="store_true", help="skip writing nested sensor sets")
     p.add_argument("--family", nargs="*", choices=list(DATASETS.values()), metavar="DATASET",
-                   help=f"run only these datasets: {', '.join(DATASETS.values())} (default: all four)")
+                   help="kept for older commands: the only dataset is airfoils")
 
 
 def bank_for(args):
@@ -639,38 +502,35 @@ def split_label(name, splits=(("train", 0.8), ("val", 0.1), ("test", 0.1))):
 
 
 def run_by_family(track, cases, args):
-    """Run a track as four separate datasets: data/<track>/<dataset>/{fields, sensors,
-    openfoam_cases, manifest.json}, plus data/<track>/index.json summarising them."""
+    """Run a track's airfoil cases as the dataset data/<track>/airfoils/{fields, sensors, openfoam_cases,
+    manifest.json}, plus data/<track>/index.json."""
     from foam_common import run_track, write_nested_sensors
     root = Path(args.data_dir).resolve() / track
-    wanted = set(args.family or DATASETS.values())
-    for fam in FAMILIES:
-        name = DATASETS[fam]
-        fam_cases = [c for c in cases if c.tags["family"] == fam]
-        if name not in wanted or not fam_cases:
-            continue
-        for c in fam_cases:
-            c.tags["dataset"] = name
-        print(f"\n=== {track} / {name} ===")
-        metas = run_track(f"{track}/{name}", fam_cases, args)
-        if args.list or args.dry_run:
-            continue
-        if metas and not args.no_sensors:
-            write_nested_sensors(root / name, metas)
-        man = json.loads((root / name / "manifest.json").read_text())["cases"]
-        # re-read right before writing: other datasets may be running in parallel (e.g. tmux)
-        index = json.loads((root / "index.json").read_text()) if (root / "index.json").exists() else {}
-        index[name] = {"family": fam, "path": name, "n_cases": len(man),
-                       "n_ok": sum(c["status"] != "failed" for c in man),
-                       "n_converged": sum(bool(c.get("converged")) for c in man),
-                       "Re_definition": FAMILY_RE_DEF[fam]}
-        (root / "index.json").write_text(json.dumps(index, indent=2))
+    name = DATASETS["airfoil"]
+    cases = [c for c in cases if c.tags.get("family") == "airfoil"]
+    if not cases:
+        return
+    for c in cases:
+        c.tags["dataset"] = name
+    print(f"\n=== {track} / {name} ===")
+    metas = run_track(f"{track}/{name}", cases, args)
+    if args.list or args.dry_run:
+        return
+    if metas and not args.no_sensors:
+        write_nested_sensors(root / name, metas)
+    man = json.loads((root / name / "manifest.json").read_text())["cases"]
+    index = json.loads((root / "index.json").read_text()) if (root / "index.json").exists() else {}
+    index[name] = {"family": "airfoil", "path": name, "n_cases": len(man),
+                   "n_ok": sum(c["status"] != "failed" for c in man),
+                   "n_converged": sum(bool(c.get("converged")) for c in man),
+                   "Re_definition": FAMILY_RE_DEF["airfoil"]}
+    (root / "index.json").write_text(json.dumps(index, indent=2))
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[1],
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    ap.add_argument("--n", type=int, default=400, help="total geometries (multiple of 4)")
+    ap.add_argument("--n", type=int, default=100, help="number of airfoils")
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
     ap.add_argument("--out", default="data/geometry_bank")
     ap.add_argument("--no-preview", action="store_true")
@@ -679,7 +539,7 @@ def main():
     report = save_bank(bank, args.out, args.seed, stats)
     if not args.no_preview:
         save_previews(bank, args.out)
-    print(f"{report['n_geometries']} geometries, {report['n_invalid']} invalid -> {args.out}")
+    print(f"{report['n_geometries']} airfoils, {report['n_invalid']} invalid -> {args.out}")
 
 
 if __name__ == "__main__":

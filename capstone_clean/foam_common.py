@@ -339,7 +339,7 @@ writePrecision  12;
 writeCompression off;
 timeFormat      general;
 timePrecision   8;
-runTimeModifiable false;
+runTimeModifiable true;
 """),
         "system/fvSchemes": foam_file("dictionary", "fvSchemes", """
 ddtSchemes      { default steadyState; }
@@ -460,6 +460,31 @@ class Foam:
         if check and (r.returncode != 0 or "FOAM FATAL" in text):
             raise RuntimeError(f"`{' '.join(cmd)}` failed (see {log})")
         return text
+
+    def run_limited(self, cmd, cwd, tag, limit_s):
+        """Run the solver for at most limit_s seconds. At the limit, controlDict is switched to
+        'stopAt writeNow' (the solver reads it every iteration: runTimeModifiable true), so the solver
+        writes its current fields and stops cleanly; if it has not stopped 5 minutes later it is killed.
+        Returns (log text, True if the time limit was hit)."""
+        log = Path(cwd) / f"log.{tag}"
+        hit = False
+        with open(log, "w") as fh:
+            proc = subprocess.Popen(self.prefix + cmd, cwd=cwd, stdout=fh, stderr=subprocess.STDOUT)
+            try:
+                proc.wait(timeout=limit_s)
+            except subprocess.TimeoutExpired:
+                hit = True
+                cd = Path(cwd) / "system" / "controlDict"
+                cd.write_text(re.sub(r"stopAt\s+\w+;", "stopAt          writeNow;", cd.read_text()))
+                try:
+                    proc.wait(timeout=300)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        text = log.read_text(errors="replace")
+        if not hit and (proc.returncode != 0 or "FOAM FATAL" in text):
+            raise RuntimeError(f"`{' '.join(cmd)}` failed (see {log})")
+        return text, hit
 
 
 def parse_check_mesh(text):
@@ -632,7 +657,7 @@ def _parabolic(y, U_mean):
 # ======================================================================================
 
 
-def simulate_case(spec: CaseSpec, track_dir: Path, foam: Foam, overwrite=False, clean=False):
+def simulate_case(spec: CaseSpec, track_dir: Path, foam: Foam, overwrite=False, clean=False, time_limit_min=0):
     case_dir = track_dir / "openfoam_cases" / spec.name
     npz_path = track_dir / "fields" / f"{spec.name}.npz"
     if npz_path.exists() and not overwrite:
@@ -663,7 +688,13 @@ def simulate_case(spec: CaseSpec, track_dir: Path, foam: Foam, overwrite=False, 
     (case_dir / "0" / "U").write_text(_u_file(spec, names, profiles))
     (case_dir / "0" / "p").write_text(_p_file(names))
 
-    log_meta = parse_solver_log(foam.run(foam.solver, case_dir, "solver"))
+    if time_limit_min and time_limit_min > 0:
+        text, hit_limit = foam.run_limited(foam.solver, case_dir, "solver", time_limit_min * 60)
+    else:
+        text, hit_limit = foam.run(foam.solver, case_dir, "solver"), False
+    log_meta = parse_solver_log(text)
+    if hit_limit:                               # stopped at the time limit: kept, flagged for a later rerun
+        log_meta["converged"] = False
 
     tname = latest_time(case_dir)
     if float(tname) == 0:
@@ -688,6 +719,7 @@ def simulate_case(spec: CaseSpec, track_dir: Path, foam: Foam, overwrite=False, 
         "mesh_quality": quality, "time_dir": tname, **log_meta,
         "openfoam": foam.version, "solver": " ".join(foam.solver),
         "wall_time_s": round(time.time() - t0, 1),
+        "hit_time_limit": bool(hit_limit), "time_limit_min": time_limit_min or None,
         "fields_file": str(npz_path.relative_to(track_dir)),
         "notes": "steady, laminar, incompressible, kinematic p (p/rho); cavity p is referenced to cell 0",
     }
@@ -698,9 +730,9 @@ def simulate_case(spec: CaseSpec, track_dir: Path, foam: Foam, overwrite=False, 
     return meta
 
 
-def _worker(spec, track_dir, foam, overwrite, clean):
+def _worker(spec, track_dir, foam, overwrite, clean, time_limit_min=0):
     try:
-        return simulate_case(spec, track_dir, foam, overwrite, clean)
+        return simulate_case(spec, track_dir, foam, overwrite, clean, time_limit_min)
     except Exception as e:  # keep the sweep going; failures are recorded in the manifest
         return {"case": spec.name, "status": "failed", "error": str(e), "tags": spec.tags, "Re": spec.Re}
 
@@ -895,6 +927,9 @@ def common_parser(description):
     p.add_argument("--density-scale", type=float, default=1.0,
                    help="multiply mesh resolution, e.g. 0.5 for a quick smoke test")
     p.add_argument("--iter-scale", type=float, default=1.0, help="multiply max SIMPLE iterations")
+    p.add_argument("--case-time-limit", type=float, default=0, metavar="MIN",
+                   help="stop a case's solver after this many minutes (fields kept, flagged hit_time_limit; "
+                        "0 = no limit)")
     p.add_argument("--lid", choices=["uniform", "regularized"], default="uniform",
                    help="lid velocity for cavity cases (regularized = 16x^2(1-x)^2)")
     p.add_argument("--foam-prefix", default="",
@@ -954,7 +989,8 @@ def run_track(track_name, specs, args):
           f"{args.jobs} in parallel")
     results = []
     with ProcessPoolExecutor(max_workers=args.jobs) as ex:
-        futs = [ex.submit(_worker, s, track_dir, foam, args.overwrite, args.clean_cases) for s in specs]
+        futs = [ex.submit(_worker, s, track_dir, foam, args.overwrite, args.clean_cases,
+                           getattr(args, "case_time_limit", 0)) for s in specs]
         for k, f in enumerate(as_completed(futs), 1):
             r = f.result()
             results.append(r)
@@ -962,7 +998,8 @@ def run_track(track_name, specs, args):
                 info = r["error"]
             else:
                 info = (f"{'converged' if r['converged'] else 'NOT converged'} after {r['iterations']} it, "
-                        f"{r['n_cells']} cells, {r['wall_time_s']} s")
+                        f"{r['n_cells']} cells, {r['wall_time_s']} s"
+                        + (" - STOPPED AT TIME LIMIT (rerun later)" if r.get("hit_time_limit") else ""))
             print(f"[{k}/{len(specs)}] {r['case']}: {r['status']} - {info}", flush=True)
 
     manifest_path = track_dir / "manifest.json"

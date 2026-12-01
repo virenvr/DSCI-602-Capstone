@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pinn_core import (add_common_args, aggregate, dataset_cases, dataset_geometries,  # noqa: E402
+from pinn_core import (apply_shard, all_rows, add_common_args, aggregate, dataset_cases, dataset_geometries,  # noqa: E402
                        read_rows, reconstruct_case, reconstruct_reynolds, selected_datasets, setup)
 
 TRACK = "trackC_reynolds"
@@ -46,6 +46,7 @@ def main():
     for ds in selected_datasets(args, TRACK):
         geos = [g for g in (args.geometry or dataset_geometries(ds)) if g in dataset_geometries(ds)]
         plan += [(ds, g, k, z) for g in geos for k in args.n_sensors for z in args.noise]
+    plan = apply_shard(plan, args.shard)
     print(f"{len(plan)} Re-conditioned runs planned" + (" (+ per-case baselines)" if args.per_case else ""))
     if args.dry_run:
         for ds, g, k, z in plan:
@@ -59,12 +60,12 @@ def main():
             for name in dataset_cases(ds, geometry=g):
                 reconstruct_case(ds, name, args, device, out / ds.name, k, z)
 
-    rows = [r for ds in selected_datasets(args, TRACK) for r in read_rows(out / ds.name / "summary_parametric.csv")]
+    rows = all_rows(out, "summary_parametric.csv")   # every dataset run so far (parallel jobs too)
     aggregate(rows, ["dataset", "split", "n_sensors", "noise"], out / "summary_by_split.csv",
               "Track C - Re-conditioned PINN error by Re split")
     aggregate(rows, ["dataset", "geometry", "Re", "split", "n_sensors", "noise"], out / "summary_by_re.csv")
     if args.per_case:
-        base = [r for ds in selected_datasets(args, TRACK) for r in read_rows(out / ds.name / "summary_single.csv")]
+        base = all_rows(out, "summary_single.csv")
         aggregate(base, ["dataset", "split", "n_sensors", "noise"], out / "summary_per_case_baseline.csv",
                   "Track C - single-case PINN baseline by Re split")
 

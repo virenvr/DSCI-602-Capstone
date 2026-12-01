@@ -25,6 +25,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -184,6 +185,30 @@ def ns_residuals(model, X, nu, formulation):
 # ======================================================================================
 
 
+def densify_boundary(xy, vals, rounds):
+    """Improved boundary sampling: insert a point halfway between each boundary point and its nearest
+    neighbour (values averaged), `rounds` times - roughly doubling the density each round. Pairs further
+    apart than 1.5x the median spacing (e.g. across a thin trailing edge or between patches) are skipped."""
+    if rounds <= 0 or len(xy) < 3:
+        return xy, vals
+    from scipy.spatial import cKDTree
+    for _ in range(rounds):
+        d, j = cKDTree(xy).query(xy, k=2)
+        d, j = d[:, 1], j[:, 1]
+        i = np.arange(len(xy))
+        keep = (d < 1.5 * np.median(d)) & (i < j)
+        pairs = {(a, b) for a, b in zip(i[keep], j[keep])}
+        # also the mutual-nearest pairs seen from the other side
+        keep2 = (d < 1.5 * np.median(d)) & (i > j)
+        pairs |= {(b, a) for a, b in zip(i[keep2], j[keep2])}
+        if not pairs:
+            break
+        a, b = np.array(sorted(pairs)).T
+        xy = np.r_[xy, 0.5 * (xy[a] + xy[b])]
+        vals = np.r_[vals, 0.5 * (vals[a] + vals[b])]
+    return xy, vals
+
+
 class Problem:
     """Stacks points from one or more cases. Inputs are (x, y) or, if parametric, (x, y, log Re)."""
 
@@ -208,27 +233,46 @@ class Problem:
         self.S_uv = T(np.concatenate(S_uv)) if S_uv else None
         self.S_p = T(np.concatenate(S_p)) if S_p else None
 
+        refine = int(getattr(args, "bnd_refine", 0) or 0)
+
         def stack(attr, val_attr=None):
-            X, V, NU = [], [], []
+            X, V = [], []
             for c in cases:
                 xy = getattr(c, attr)
                 if len(xy):
+                    vals = getattr(c, val_attr) if val_attr else np.zeros((len(xy), 0))
+                    xy, vals = densify_boundary(xy, vals, refine)          # improved boundary sampling
                     X.append(with_re(xy, c))
-                    if val_attr:
-                        V.append(getattr(c, val_attr))
+                    V.append(vals)
             if not X:
-                return None, None
-            return T(np.concatenate(X)), (T(np.concatenate(V)) if val_attr else None)
+                return None, None, None
+            Xn, Vn = np.concatenate(X), np.concatenate(V)
+            return T(Xn), (T(Vn) if val_attr else None), (Xn, Vn)
 
-        self.B_uv_X, self.B_uv = stack("bc_uv_xy", "bc_uv_val")
-        self.B_p0_X, _ = stack("bc_p0_xy")
-        self.B_v0_X, _ = stack("bc_v0_xy")
+        self.B_uv_X, self.B_uv, uv_np = stack("bc_uv_xy", "bc_uv_val")
+        self.B_p0_X, _, _ = stack("bc_p0_xy")
+        self.B_v0_X, _, _ = stack("bc_v0_xy")
 
         C_X, C_nu = [], []
         for c in cases:
             C_X.append(with_re(np.c_[c.x, c.y], c))
             C_nu.append(np.full(len(c.x), c.nu))
-        self.C_X, self.C_nu = T(np.concatenate(C_X)), T(np.concatenate(C_nu))
+        C_np = np.concatenate(C_X)
+        self.C_X, self.C_nu = T(C_np), T(np.concatenate(C_nu))
+        # distance of every collocation point to the nearest no-slip boundary point (walls / bodies),
+        # and to its nearest collocation neighbour (local mesh spacing) - used by the samplers
+        self.C_wall_d = np.full(len(C_np), np.inf)
+        if uv_np is not None:
+            from scipy.spatial import cKDTree
+            ns = np.all(np.abs(uv_np[1]) < 1e-12, axis=1)
+            if ns.any():
+                self.C_wall_d = cKDTree(uv_np[0][ns]).query(C_np)[0]
+        if len(C_np) > 1:
+            from scipy.spatial import cKDTree
+            self.C_spacing = cKDTree(C_np[:, :2]).query(C_np[:, :2], k=2)[0][:, 1]
+        else:
+            self.C_spacing = np.ones(len(C_np))
+        self.n_sensors_pts = 0 if self.S_X is None else len(self.S_X)
 
         allX = torch.cat([t for t in (self.C_X, self.B_uv_X, self.B_p0_X, self.B_v0_X) if t is not None])
         pad = 0.02 * (allX.max(0).values - allX.min(0).values)
@@ -275,6 +319,126 @@ def grad_stats(model, terms):
         flat = torch.cat([gi.abs().flatten() for gi in g if gi is not None])
         out[k] = (flat.max().item(), flat.mean().item())
     return out
+
+
+# ======================================================================================
+# Mitigation machinery: collocation samplers (near-wall, RAR) and NTK loss weights
+# ======================================================================================
+
+
+class CollocSampler:
+    """Draws collocation batches.
+      uniform                      default
+      near-wall (improved boundary sampling)   P ~ 1 + alpha exp(-d_wall / delta)
+      RAR (residual-adaptive refinement, Lu et al. 2021; RAR-D, Wu et al. 2023): every
+          --rar-every iterations the PDE residual is evaluated on every collocation point and
+          (a) the sampling density is set to  P ~ base x (r^k / E[r^k] + c), and
+          (b) --rar-add new points are inserted around the highest-residual points (jittered within
+              0.4 x the local mesh spacing), so the refinement grows the training set where the
+              network violates the equations most."""
+
+    def __init__(self, P, args, gen):
+        self.P, self.args, self.gen = P, args, gen
+        a = float(getattr(args, "near_wall_alpha", 0.0) or 0.0)
+        dl = float(getattr(args, "near_wall_delta", 0.05) or 0.05)
+        d = np.where(np.isfinite(P.C_wall_d), P.C_wall_d, 1e9)
+        self.base = 1.0 + a * np.exp(-d / dl) if a > 0 else np.ones(len(d))
+        self.rar_w = np.ones(len(d))
+        self.n_added = 0
+        self._update()
+
+    def _update(self):
+        w = self.base * self.rar_w
+        self.prob = torch.as_tensor(w / w.sum(), dtype=torch.float64)
+        self.uniform = bool(np.allclose(w, w[0]))
+
+    def draw(self, n):
+        nC = len(self.P.C_X)
+        if self.uniform:
+            if nC <= n:
+                return torch.arange(nC, device=self.P.C_X.device)
+            return torch.randint(0, nC, (n,), generator=self.gen).to(self.P.C_X.device)
+        return torch.multinomial(self.prob, n, replacement=True, generator=self.gen).to(self.P.C_X.device)
+
+    def residuals(self, model, chunk=8192):
+        P, out = self.P, []
+        for s in range(0, len(P.C_X), chunk):
+            X = P.C_X[s:s + chunk].detach().clone()
+            rx, ry, rc = ns_residuals(model, X, P.C_nu[s:s + chunk], self.args.formulation)
+            out.append(torch.sqrt(rx ** 2 + ry ** 2 + rc ** 2).detach().cpu().numpy())
+        return np.concatenate(out)
+
+    def refine(self, model):
+        """One RAR step. Returns a dict for the training log."""
+        a = self.args
+        r = self.residuals(model)
+        k, c = float(getattr(a, "rar_k", 2.0)), float(getattr(a, "rar_c", 1.0))
+        rk = r ** k
+        self.rar_w = rk / max(rk.mean(), 1e-30) + c
+        n_add = int(getattr(a, "rar_add", 0) or 0)
+        cap = int(getattr(a, "rar_max_added", 20000) or 0)
+        n_add = max(0, min(n_add, cap - self.n_added))
+        if n_add:
+            P = self.P
+            top = np.argsort(r)[-n_add:]
+            rng = np.random.default_rng(int(torch.randint(0, 2 ** 31 - 1, (1,), generator=self.gen)))
+            h = 0.4 * P.C_spacing[top]
+            Xc = P.C_X[top].detach().cpu().numpy().copy()
+            Xc[:, 0] += rng.uniform(-1, 1, n_add) * h
+            Xc[:, 1] += rng.uniform(-1, 1, n_add) * h
+            dev, dt = P.C_X.device, P.C_X.dtype
+            P.C_X = torch.cat([P.C_X, torch.as_tensor(Xc, dtype=dt, device=dev)])
+            P.C_nu = torch.cat([P.C_nu, P.C_nu[torch.as_tensor(top, device=dev)]])
+            P.C_wall_d = np.r_[P.C_wall_d, P.C_wall_d[top]]
+            P.C_spacing = np.r_[P.C_spacing, P.C_spacing[top]]
+            self.base = np.r_[self.base, self.base[top]]
+            self.rar_w = np.r_[self.rar_w, self.rar_w[top]]
+            self.n_added += n_add
+        self._update()
+        top10 = np.sort(r)[-max(1, len(r) // 10):]
+        return {"rar_res_mean": float(r.mean()), "rar_top10_share": float((top10 ** 2).sum() / max((r ** 2).sum(), 1e-30)),
+                "rar_points_added": self.n_added}
+
+
+def ntk_traces(model, P, args, gen, m=32):
+    """Per-term mean NTK trace, tr(K_k)/n_k = E_i ||d r_i / d theta||^2, estimated on m random points
+    per term (Wang, Yu & Perdikaris 2022, 'When and why PINNs fail to train: an NTK perspective')."""
+    params = [p for p in model.parameters() if p.requires_grad]
+
+    def sq_norm(r):
+        g = torch.autograd.grad(r, params, retain_graph=True, allow_unused=True)
+        return sum(float((x ** 2).sum()) for x in g if x is not None)
+
+    def pick(X, n):
+        return torch.randint(0, len(X), (min(n, len(X)),), generator=gen).to(X.device)
+
+    tr = {}
+    if P.S_X is not None:
+        X = P.S_X[pick(P.S_X, m)].clone()
+        u, v, _ = uvp(model, X, args.formulation)
+        tr["data"] = float(np.mean([sq_norm(u[i]) + sq_norm(v[i]) for i in range(len(X))]))
+    vals = []
+    for Xb, comps in ((P.B_uv_X, (0, 1)), (P.B_p0_X, (2,)), (P.B_v0_X, (1,))):
+        if Xb is None:
+            continue
+        X = Xb[pick(Xb, max(4, m // 3))].clone()
+        out = uvp(model, X, args.formulation)
+        vals += [sum(sq_norm(out[c][i]) for c in comps) for i in range(len(X))]
+    if vals:
+        tr["bc"] = float(np.mean(vals))
+    idx = pick(P.C_X, m)
+    rx, ry, rc = ns_residuals(model, P.C_X[idx].clone(), P.C_nu[idx], args.formulation)
+    use_c = args.formulation != "streamfunction"
+    tr["pde"] = float(np.mean([sq_norm(rx[i]) + sq_norm(ry[i]) + (sq_norm(rc[i]) if use_c else 0.0)
+                               for i in range(len(idx))]))
+    return tr
+
+
+def ntk_weights(traces, base):
+    """lambda_k = sum_j tr_j / tr_k (x the user's base weight): terms whose NTK block is small - the ones
+    gradient descent would learn slowly - are boosted so all terms converge at similar rates."""
+    total = sum(traces.values())
+    return {k: base.get(k, 1.0) * total / max(t, 1e-30) for k, t in traces.items()}
 
 
 # ======================================================================================
@@ -333,23 +497,35 @@ def train(model, P, args, monitor=None, snapshot=None):
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     gamma = (args.lr_final / args.lr) ** (1.0 / max(args.iters, 1))
     sched = torch.optim.lr_scheduler.ExponentialLR(opt, gamma)
-    nC = len(P.C_X)
     gen = torch.Generator(device="cpu").manual_seed(args.seed)
     history, t0 = [], time.time()
     snap_every = getattr(args, "snapshot_every", 0)
+    sampler = CollocSampler(P, args, gen)
+    use_rar = bool(getattr(args, "rar", False))
+    rar_every = int(getattr(args, "rar_every", 1000) or 1000)
+    use_ntk = bool(getattr(args, "ntk", False))
+    ntk_every = int(getattr(args, "ntk_every", 1000) or 1000)
+    base_w = dict(weights)
+    extra = {}                      # latest RAR / NTK numbers, added to the log rows
 
     def batch():
-        if nC <= args.batch:
-            return torch.arange(nC, device=P.C_X.device)
-        return torch.randint(0, nC, (args.batch,), generator=gen).to(P.C_X.device)
+        return sampler.draw(args.batch)
 
     if snapshot:
         snapshot(model, 0, "init", {k: _f(v) for k, v in loss_terms(model, P, args, batch()).items()})
 
     for it in range(1, args.iters + 1):
+        if use_rar and it % rar_every == 0:
+            extra.update(sampler.refine(model))
+        if use_ntk and (it == 1 or it % ntk_every == 0):
+            tr = ntk_traces(model, P, args, gen)
+            new = ntk_weights(tr, base_w)
+            for k, v in new.items():        # smoothed, like the annealing scheme
+                weights[k] = v if it == 1 else 0.5 * weights[k] + 0.5 * v
+            extra.update({f"ntk_trace_{k}": v for k, v in tr.items()})
         terms = loss_terms(model, P, args, batch())
         log_now = it == 1 or it % args.log_every == 0 or it == args.iters
-        adapt_now = args.adaptive and it % args.adapt_every == 0
+        adapt_now = args.adaptive and not use_ntk and it % args.adapt_every == 0
         gstats = grad_stats(model, terms) if (log_now or adapt_now) else {}
         if adapt_now and "pde" in gstats:  # learning-rate annealing (Wang, Teng & Perdikaris 2021)
             gmax = gstats["pde"][0]
@@ -371,7 +547,7 @@ def train(model, P, args, monitor=None, snapshot=None):
                    **{f"L_{k}": _f(v) for k, v in terms.items()},
                    **{f"w_{k}": weights[k] for k in terms},
                    **{f"gmean_{k}": g[1] for k, g in gstats.items()},
-                   "lr": sched.get_last_lr()[0]}
+                   "lr": sched.get_last_lr()[0], **extra}
             if monitor:
                 row.update(monitor(model))
             history.append(row)
@@ -380,8 +556,13 @@ def train(model, P, args, monitor=None, snapshot=None):
                                    or k.startswith("err")), flush=True)
 
     if args.lbfgs > 0:
-        if nC > args.lbfgs_points:  # fixed collocation subset for the deterministic L-BFGS phase
-            idx = torch.randint(0, nC, (args.lbfgs_points,), generator=gen).to(P.C_X.device)
+        if use_rar:
+            extra.update(sampler.refine(model))
+        nC = len(P.C_X)
+        if nC > args.lbfgs_points or not sampler.uniform:
+            # fixed collocation subset for the deterministic L-BFGS phase (drawn with the same
+            # near-wall / residual-adaptive density as the Adam batches)
+            idx = sampler.draw(args.lbfgs_points)
         else:
             idx = torch.arange(nC, device=P.C_X.device)
         # with snapshots, L-BFGS runs in short chunks (its state carries over) so the movie shows it too
@@ -461,7 +642,47 @@ def save_history(path, history):
         w.writerows(history)
 
 
+# ---- sharding: split a sweep over parallel jobs (Slurm arrays) -------------------------------
+# Each shard (apply_shard) or tagged job (environment PINN_LOG_TAG, e.g. "task3") appends to its own
+# summary/log file - summary_single.task3.csv - so parallel jobs never write the same file; readers merge them.
+SHARD_SUFFIX = f".{os.environ['PINN_LOG_TAG']}" if os.environ.get("PINN_LOG_TAG") else ""
+
+
+def parse_shard(spec):
+    try:
+        k, n = (int(v) for v in str(spec).split("/"))
+    except ValueError:
+        raise SystemExit(f"--shard must look like K/N (e.g. 0/8), got {spec!r}")
+    if not 0 <= k < n:
+        raise SystemExit(f"--shard {spec}: K must be in 0..N-1")
+    return k, n
+
+
+def apply_shard(items, spec):
+    """Every N-th item starting at K for --shard K/N. Also makes this process append to
+    shard-specific summary files, so parallel shards never write the same file."""
+    global SHARD_SUFFIX
+    if not spec:
+        return items
+    k, n = parse_shard(spec)
+    if n > 1:
+        SHARD_SUFFIX = f".shard{k}of{n}"
+    return items[k::n]
+
+
+def summary_variants(path):
+    """The summary/log file and its shard variants, oldest first."""
+    path = Path(path)
+    files = [path] if path.exists() else []
+    files += [f for f in path.parent.glob(f"{path.stem}.*{path.suffix}") if f.is_file()]
+    return sorted(files, key=lambda f: f.stat().st_mtime)
+
+
 def append_summary(path, row):
+    path = Path(path)
+    if SHARD_SUFFIX:
+        path = path.with_name(f"{path.stem}{SHARD_SUFFIX}{path.suffix}")
+    path.parent.mkdir(parents=True, exist_ok=True)
     new = not path.exists()
     with open(path, "a", newline="") as f:
         w = csv.DictWriter(f, list(row))
@@ -963,10 +1184,12 @@ def aggregate(rows, group_cols, out_csv, title=None, only_converged=True):
         return []
     out_csv = Path(out_csv)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_csv, "w", newline="") as f:
+    tmp = out_csv.with_name(f".{out_csv.name}.{os.getpid()}.tmp")   # atomic: parallel jobs may write too
+    with open(tmp, "w", newline="") as f:
         w = csv.DictWriter(f, list(table[0]))
         w.writeheader()
         w.writerows(table)
+    os.replace(tmp, out_csv)
     if title:
         print(f"\n{title}  ({out_csv})")
         hdr = group_cols + ["n_runs", "median |U| err", "fail rate"]
@@ -978,16 +1201,23 @@ def aggregate(rows, group_cols, out_csv, title=None, only_converged=True):
     return table
 
 
-def read_rows(csv_path):
-    p = Path(csv_path)
-    if not p.exists():
+def all_rows(track_out: Path, name: str):
+    """Rows from <track_out>/<dataset>/<name> (+ shard files) for every dataset with results."""
+    root = Path(track_out)
+    if not root.is_dir():
         return []
-    with open(p) as f:
-        rows = list(csv.DictReader(f))
+    return [r for d in sorted(p for p in root.iterdir() if p.is_dir()) for r in read_rows(d / name)]
+
+
+def read_rows(csv_path):
+    """Rows of a summary file and its shard variants; a re-run of the same run/case replaces
+    the earlier row (files are read oldest first)."""
     latest = {}
-    for r in rows:   # a re-run of the same run/case replaces the earlier row
-        r["cfd_converged"] = r.get("cfd_converged") not in ("False", "0")
-        latest[(r.get("run"), r.get("case"))] = r
+    for f in summary_variants(csv_path):
+        with open(f) as fh:
+            for r in csv.DictReader(fh):
+                r["cfd_converged"] = r.get("cfd_converged") not in ("False", "0")
+                latest[(r.get("run"), r.get("case"))] = r
     return list(latest.values())
 
 
@@ -1059,6 +1289,20 @@ def add_common_args(p, n_sensors=(100,), noise=(0.0,), families=True, multi_sens
     p.add_argument("--w-pde", type=float, default=1.0)
     p.add_argument("--adaptive", action="store_true", help="learning-rate-annealing loss weights")
     p.add_argument("--adapt-every", type=int, default=100)
+    # mitigation methods (all off by default)
+    p.add_argument("--rar", action="store_true", help="residual-adaptive refinement of the collocation points")
+    p.add_argument("--rar-every", type=int, default=1000, help="RAR refresh interval (Adam iterations)")
+    p.add_argument("--rar-add", type=int, default=500, help="new points added per RAR step around the worst residuals")
+    p.add_argument("--rar-max-added", type=int, default=20000)
+    p.add_argument("--rar-k", type=float, default=2.0, help="RAR-D exponent: density ~ r^k / E[r^k] + c")
+    p.add_argument("--rar-c", type=float, default=1.0)
+    p.add_argument("--ntk", action="store_true", help="NTK-trace loss weights (replaces --adaptive)")
+    p.add_argument("--ntk-every", type=int, default=1000)
+    p.add_argument("--bnd-refine", type=int, default=0,
+                   help="improved boundary sampling: rounds of boundary-point densification (each ~2x)")
+    p.add_argument("--near-wall-alpha", type=float, default=0.0,
+                   help="improved boundary sampling: collocation density ~ 1 + alpha exp(-d_wall / delta)")
+    p.add_argument("--near-wall-delta", type=float, default=0.05)
     p.add_argument("--log-every", type=int, default=500)
     p.add_argument("--fail-threshold", type=float, default=0.1, help="|U| rel L2 above this = failed")
     p.add_argument("--snapshot-every", type=int, default=0,
@@ -1071,6 +1315,8 @@ def add_common_args(p, n_sensors=(100,), noise=(0.0,), families=True, multi_sens
     p.add_argument("--double", action="store_true", help="float64 (slower, more accurate derivatives)")
     p.add_argument("--out", default="results", help="results root")
     p.add_argument("--dry-run", action="store_true", help="list the runs that would be trained and exit")
+    p.add_argument("--shard", help="K/N: run only every N-th planned run starting at K (for Slurm arrays: "
+                   "--shard $SLURM_ARRAY_TASK_ID/N)")
 
 
 def setup(args):
